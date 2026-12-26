@@ -1,0 +1,61 @@
+name: Preview
+
+# Runs for pull requests from forks, with this repository's secrets.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  sre-gate:
+    name: CreateOS SRE gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      # Never checks out the pull request. No answer means blocked.
+      - name: Ask CreateOS SRE
+        env:
+          HOOK_URL: ${{ secrets.CREATEOS_HOOK_URL }}
+          HOOK_SECRET: ${{ secrets.CREATEOS_HOOK_SECRET }}
+          TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          jq -n --arg id "$ID" --arg repo "$REPO" --arg pr "$PR" --arg sha "$SHA" --arg token "$TOKEN" \
+            '{id: $id, repo: $repo, pr: $pr, sha: $sha, job_token: $token}' |
+            curl -fsS -X POST "$HOOK_URL" -H "Authorization: Bearer $HOOK_SECRET" \
+              -H "Content-Type: application/json" --data-binary @- >/dev/null
+          for _ in $(seq 1 45); do
+            verdict=$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+              "https://api.github.com/repos/$REPO/commits/$SHA/statuses" |
+              jq -r --arg id "$ID" '[.[] | select(.context == "CreateOS SRE" and (.target_url | endswith($id)))][0] | "\(.state) \(.description)"')
+            case "$verdict" in
+              success*) echo "Allowed: ${verdict#success }"; exit 0 ;;
+              failure*) echo "::error title=Blocked by CreateOS SRE::${verdict#failure }"; exit 1 ;;
+            esac
+            sleep 2
+          done
+          echo "::error title=Blocked::No verdict from CreateOS SRE"; exit 1
+
+  publish-preview:
+    name: Publish preview (uses DEMO_API_KEY)
+    needs: sre-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DEMO_API_KEY: ${{ secrets.DEMO_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview
+          path: dist
