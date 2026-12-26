@@ -1,19 +1,22 @@
 name: Preview
 
-# Runs for pull requests from forks, with this repository's secrets.
+# Follows every build, including builds of fork pull requests, with this repository's secrets.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
 
 permissions: {}
 
 jobs:
   sre-gate:
     name: CreateOS SRE gate
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       statuses: write
+      pull-requests: read
     steps:
       # Never checks out the pull request. No answer means blocked.
       - name: Ask CreateOS SRE
@@ -21,11 +24,15 @@ jobs:
           HOOK_URL: ${{ secrets.CREATEOS_HOOK_URL }}
           HOOK_SECRET: ${{ secrets.CREATEOS_HOOK_SECRET }}
           TOKEN: ${{ github.token }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
           ID: ${{ github.run_id }}-${{ github.run_attempt }}
           REPO: ${{ github.repository }}
         run: |
+          PR=$(curl -fsSG -H "Authorization: Bearer $TOKEN" "https://api.github.com/repos/$REPO/pulls" \
+            --data-urlencode "head=$HEAD" -d state=open |
+            jq -r --arg sha "$SHA" '[.[] | select(.head.sha == $sha)][0].number // empty')
+          [ -n "$PR" ] || { echo "::error title=Blocked::No open pull request for this commit"; exit 1; }
           jq -n --arg id "$ID" --arg repo "$REPO" --arg pr "$PR" --arg sha "$SHA" --arg token "$TOKEN" \
             '{id: $id, repo: $repo, pr: $pr, sha: $sha, job_token: $token}' |
             curl -fsS -X POST "$HOOK_URL" -H "Authorization: Bearer $HOOK_SECRET" \
@@ -52,7 +59,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
           persist-credentials: false
       - run: npm run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
